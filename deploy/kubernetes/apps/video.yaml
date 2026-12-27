@@ -1,0 +1,126 @@
+# Video streaming app: ffmpeg encodes a live HLS stream in two qualities, a caching edge delivers it, players watch it.
+apiVersion: v1
+kind: Namespace
+metadata: { name: demo-video, labels: { app.kubernetes.io/part-of: infra-intelligence-demo } }
+---
+# Lets the platform read this namespace. The role is in ../monitoring.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: infra-intelligence-reader, namespace: demo-video }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: infra-intelligence-reader }
+subjects: [{ kind: ServiceAccount, name: infra-intelligence-reader, namespace: monitoring }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: video-origin, namespace: demo-video }
+spec:
+  replicas: 1
+  strategy: { type: Recreate } # Two encoders would write two different streams.
+  selector: { matchLabels: { app: video-origin } }
+  template:
+    metadata: { labels: { app: video-origin, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: encoder # A moving test picture and a tone, encoded in real time.
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [sh, -c]
+          args:
+            - >-
+              mkdir -p /media/live && exec ffmpeg -hide_banner -loglevel warning -nostats
+              -re -f lavfi -i testsrc2=size=854x480:rate=25 -re -f lavfi -i sine=frequency=440:sample_rate=48000
+              -filter_complex "[0:v]split=2[high][l];[l]scale=426:240[low]"
+              -map [high] -map 1:a -map [low] -map 1:a
+              -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -threads 2 -g 50 -keyint_min 50 -sc_threshold 0
+              -b:v:0 1000k -maxrate:v:0 1200k -bufsize:v:0 2000k -b:v:1 300k -maxrate:v:1 360k -bufsize:v:1 600k
+              -c:a aac -b:a 64k
+              -f hls -hls_time 2 -hls_list_size 6 -hls_delete_threshold 4
+              -hls_flags delete_segments+independent_segments+temp_file -start_number "$(date +%s)"
+              -var_stream_map "v:0,a:0,name:high v:1,a:1,name:low"
+              -hls_segment_filename "/media/live/%v_%d.ts" "/media/live/%v.m3u8"
+          resources: { requests: { cpu: 250m, memory: 128Mi }, limits: { cpu: "1", memory: 256Mi } }
+          livenessProbe: # The playlist must be newer than 20 seconds, otherwise the encoder hangs.
+            exec: { command: [sh, -c, "test $(( $(date +%s) - $(stat -c %Y /media/live/high.m3u8) )) -lt 20"] }
+            initialDelaySeconds: 15
+            timeoutSeconds: 5
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: media, mountPath: /media }]
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, video.py]
+          ports: [{ containerPort: 8080 }]
+          env: [{ name: SERVICE_NAME, value: "video-origin" }]
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { cpu: 250m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /live/high.m3u8, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: media, mountPath: /media, readOnly: true }]
+      volumes: [{ name: media, emptyDir: { sizeLimit: 128Mi } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: video-origin, namespace: demo-video }
+spec:
+  selector: { app: video-origin }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: video-edge, namespace: demo-video }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: video-edge } }
+  template:
+    metadata: { labels: { app: video-edge, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, video.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "video-edge" }
+            - { name: ORIGIN_URL, value: "http://video-origin:8080" }
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { cpu: 250m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: video-edge, namespace: demo-video }
+spec:
+  selector: { app: video-edge }
+  ports: [{ port: 8080 }]
+---
+# Players that download the stream and play it in real time.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: video-players, namespace: demo-video }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: video-players } }
+  template:
+    metadata: { labels: { app: video-players, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, video.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "video-players" }
+            - { name: EDGE_URL, value: "http://video-edge:8080" }
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { cpu: "1", memory: 256Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }

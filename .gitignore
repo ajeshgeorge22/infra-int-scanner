@@ -1,0 +1,48 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+kubeconfig.y*ml
+*.kubeconfig
+
+# Local tools, databases and generated output
+.tools/
+.demo/
+*.db
+*.sqlite3
+/exports/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+*.tsbuildinfo
+
+# Editors and OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+.claude/settings.local.json
+frontend/test-results/
+frontend/e2e-screenshots/
+
+# Files placed here are mounted read-only for the Kubernetes connector
+/deploy/kubeconfig/*
+!/deploy/kubeconfig/README.md

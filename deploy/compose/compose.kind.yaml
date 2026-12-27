@@ -1,0 +1,6 @@
+# Lets the platform reach the kind demo cluster. scripts/platform adds this file while that cluster exists.
+services:
+  backend: { networks: [default, kind] }
+  worker: { networks: [default, kind] }
+networks:
+  kind: { external: true }

@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  # The "service" label names a component. The Prometheus connector groups by it.
+  - job_name: demo
+    static_configs:
+      - { targets: ["chat-gateway:8080"], labels: { service: chat-gateway } }
+      - { targets: ["inference-engine-1:8080", "inference-engine-2:8080"], labels: { service: inference-engine } }
+      - { targets: ["vector-store:8080"], labels: { service: vector-store } }
+      - { targets: ["video-edge:8080"], labels: { service: video-edge } }
+  - job_name: node
+    static_configs:
+      - { targets: ["node-exporter:9100"], labels: { instance: docker-host } }

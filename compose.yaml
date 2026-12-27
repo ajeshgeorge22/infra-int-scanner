@@ -1,0 +1,169 @@
+# The platform starts by default. Profile "demo" adds the monitored sample system, "logs" adds Elasticsearch.
+# Every port is bound to the loopback interface because the API has no user accounts.
+name: infra-intelligence
+
+x-backend: &backend
+  build: ./backend
+  image: infra-intelligence/backend:local
+  env_file: .env
+  environment: &backend-env
+    APP_ENV: production
+    APP_SECRET_KEY: ${APP_SECRET_KEY:?Run the init command first, see README.md}
+    DATABASE_URL: postgresql+psycopg://infra:${POSTGRES_PASSWORD:?Run the init command first, see README.md}@postgres:5432/infra
+    OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    KUBECONFIG_DIR: /kubeconfig
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  volumes: ["./deploy/kubeconfig:/kubeconfig:ro"]
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+x-workload: &workload
+  profiles: [demo]
+  build: ./demo/workloads
+  image: infra-intelligence/demo-workload:1.0.0
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 0.25
+  mem_limit: 96m
+  healthcheck: &workload-health
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+    interval: 10s
+    timeout: 5s
+    start_period: 10s
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment: { POSTGRES_USER: infra, POSTGRES_DB: infra, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Run the init command first, see README.md}" }
+    ports: ["127.0.0.1:${POSTGRES_PORT:-5480}:5432"]
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    mem_limit: 256m
+    restart: unless-stopped
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U infra -h 127.0.0.1"], interval: 5s, timeout: 3s, retries: 12 }
+
+  migrate:
+    <<: *backend
+    command: [python, -m, app.migrate]
+    restart: "no"
+    depends_on: { postgres: { condition: service_healthy } }
+
+  backend:
+    <<: *backend
+    ports: ["127.0.0.1:${API_PORT:-8180}:8000"]
+    mem_limit: 512m
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+
+  worker:
+    <<: *backend
+    command: [python, -m, app.worker]
+    mem_limit: 512m
+    stop_grace_period: 30s
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+  frontend:
+    build: ./frontend
+    image: infra-intelligence/frontend:local
+    ports: ["127.0.0.1:${DASHBOARD_PORT:-3080}:8080"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    restart: unless-stopped
+    depends_on: { backend: { condition: service_healthy } }
+
+  # --- Demo: a small monitored system with synthetic work ---
+  chat-gateway:
+    <<: *workload
+    environment: { ROLE: gateway, UPSTREAM_URL: "http://inference-engine:8080", STORE_URL: "http://vector-store:8080", ELASTICSEARCH_URL: "${DEMO_ELASTICSEARCH_URL:-}" }
+    depends_on: [inference-engine-1, inference-engine-2, vector-store]
+
+  inference-engine-1: &inference
+    <<: *workload
+    environment: { ROLE: inference, ELASTICSEARCH_URL: "${DEMO_ELASTICSEARCH_URL:-}" }
+    cpus: 0.5
+    mem_limit: 192m
+    networks: { default: { aliases: [inference-engine] } }
+
+  inference-engine-2: *inference
+
+  vector-store:
+    <<: *workload
+    environment: { ROLE: store }
+
+  video-edge:
+    <<: *workload
+    environment: { ROLE: video, SERVICE_NAME: video-edge }
+
+  loadgen:
+    <<: *workload
+    environment: { ROLE: loadgen, TARGET_URL: "http://chat-gateway:8080" }
+    depends_on: { chat-gateway: { condition: service_healthy } }
+
+  node-exporter:
+    # Reads the Docker host. With Docker Desktop that is its virtual machine, not Windows or macOS.
+    image: prom/node-exporter:v1.9.1
+    profiles: [demo]
+    command: ["--path.procfs=/host/proc", "--path.sysfs=/host/sys", "--path.rootfs=/host/root", "--collector.disable-defaults", "--collector.cpu", "--collector.meminfo", "--collector.filesystem", "--collector.netdev", "--collector.diskstats", "--collector.loadavg", "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|run|mnt|var/lib/docker|tmp)($$|/)"]
+    volumes: ["/proc:/host/proc:ro", "/sys:/host/sys:ro", "/:/host/root:ro"]
+    pid: host
+    mem_limit: 64m
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [demo]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=3d", "--storage.tsdb.retention.size=512MB"]
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9190}:9090"]
+    volumes: ["./deploy/compose/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "prometheus-data:/prometheus"]
+    mem_limit: 384m
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"], interval: 5s, timeout: 3s, retries: 12 }
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: [demo]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true" # Read-only, and reachable from this machine only.
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3180}:3000"]
+    volumes: ["./deploy/compose/grafana/provisioning:/etc/grafana/provisioning:ro", "./deploy/compose/grafana/dashboards:/dashboards:ro"]
+    mem_limit: 384m
+    healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"], interval: 5s, timeout: 3s, retries: 24 }
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.1.3
+    profiles: [logs]
+    environment: { discovery.type: single-node, xpack.security.enabled: "false", ES_JAVA_OPTS: "-Xms512m -Xmx512m", cluster.routing.allocation.disk.threshold_enabled: "false" }
+    ports: ["127.0.0.1:${ELASTICSEARCH_PORT:-9280}:9200"]
+    volumes: ["elasticsearch-data:/usr/share/elasticsearch/data"]
+    mem_limit: 1g
+    healthcheck: { test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=3s'"], interval: 5s, timeout: 5s, retries: 36 }
+
+  # Sets up connections, runs scans and switches scenarios. Used by the scripts.
+  cli:
+    <<: *backend
+    profiles: [tools]
+    env_file: []
+    environment: { API_URL: "http://backend:8000", GRAFANA_PUBLIC_URL: "http://localhost:${GRAFANA_PORT:-3180}", DASHBOARD_URL: "http://localhost:${DASHBOARD_PORT:-3080}" }
+    entrypoint: [python, /scripts/demo_client.py]
+    command: ["--help"]
+    volumes: ["./scripts/demo_client.py:/scripts/demo_client.py:ro", "./demo/blueprints:/blueprints:ro", "./deploy/kubernetes/apps:/apps:ro"]
+    restart: "no"
+
+volumes:
+  postgres-data: {}
+  prometheus-data: {}
+  elasticsearch-data: {}

@@ -1,0 +1,10 @@
+# One control plane and two workers. The language model runs on the worker labelled pool=llm.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: infra-demo
+nodes:
+  - role: control-plane
+  - role: worker
+    labels: { pool: general }
+  - role: worker
+    labels: { pool: llm }

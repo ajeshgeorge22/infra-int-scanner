@@ -1,0 +1,2 @@
+# The same line endings everywhere. Shell scripts and containers need LF, also in a Windows checkout.
+* text=auto eol=lf

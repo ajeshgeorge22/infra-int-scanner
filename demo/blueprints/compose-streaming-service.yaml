@@ -1,0 +1,24 @@
+# Synthetic blueprint of a small video streaming service.
+services:
+  video-edge:
+    image: example/video-edge:2.4.1
+    depends_on: [origin, session-cache]
+    ports: ["8080:8080"]
+    deploy:
+      replicas: 3
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+    healthcheck: { test: ["CMD", "true"] }
+  origin:
+    image: example/origin:latest
+    environment: { STORE_URL: "http://media-store:9000/videos" }
+    volumes: ["origin-cache:/cache"]
+  session-cache:
+    image: redis:7.4-alpine
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+  media-store:
+    image: example/object-store:1.9.0
+    volumes: ["media:/data"]
+volumes: { origin-cache: {}, media: {} }

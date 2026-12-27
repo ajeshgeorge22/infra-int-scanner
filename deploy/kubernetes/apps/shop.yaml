@@ -1,0 +1,218 @@
+# Shop app: five services that call each other, Redis as the store, and shoppers.
+# orders has no limits and no probes on purpose, so that a scan has something to report.
+apiVersion: v1
+kind: Namespace
+metadata: { name: demo-shop, labels: { app.kubernetes.io/part-of: infra-intelligence-demo } }
+---
+# Lets the platform read this namespace. The role is in ../monitoring.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: infra-intelligence-reader, namespace: demo-shop }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: infra-intelligence-reader }
+subjects: [{ kind: ServiceAccount, name: infra-intelligence-reader, namespace: monitoring }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: storefront, namespace: demo-shop }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: storefront } }
+  template:
+    metadata: { labels: { app: storefront, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, shop.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "storefront" }
+          resources: { requests: { cpu: 25m, memory: 64Mi }, limits: { cpu: 200m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: storefront, namespace: demo-shop }
+spec:
+  selector: { app: storefront }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: catalog, namespace: demo-shop }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: catalog } }
+  template:
+    metadata: { labels: { app: catalog, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, shop.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "catalog" }
+          resources: { requests: { cpu: 25m, memory: 64Mi }, limits: { cpu: 200m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: catalog, namespace: demo-shop }
+spec:
+  selector: { app: catalog }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cart, namespace: demo-shop }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: cart } }
+  template:
+    metadata: { labels: { app: cart, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, shop.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "cart" }
+            - { name: REDIS_HOST, value: "redis" }
+          resources: { requests: { cpu: 25m, memory: 64Mi }, limits: { cpu: 200m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: cart, namespace: demo-shop }
+spec:
+  selector: { app: cart }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: orders, namespace: demo-shop }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: orders } }
+  template:
+    metadata: { labels: { app: orders, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, shop.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "orders" }
+            - { name: REDIS_HOST, value: "redis" }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: orders, namespace: demo-shop }
+spec:
+  selector: { app: orders }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: payments, namespace: demo-shop }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: payments } }
+  template:
+    metadata: { labels: { app: payments, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, shop.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "payments" }
+          resources: { requests: { cpu: 25m, memory: 64Mi }, limits: { cpu: 200m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: payments, namespace: demo-shop }
+spec:
+  selector: { app: payments }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: redis, namespace: demo-shop }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: redis } }
+  template:
+    metadata: { labels: { app: redis } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 999, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: redis
+          image: redis:7.2-alpine
+          args: [--save, "", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru]
+          ports: [{ containerPort: 6379 }]
+          resources: { requests: { cpu: 25m, memory: 48Mi }, limits: { cpu: 200m, memory: 128Mi } }
+          readinessProbe: { exec: { command: [redis-cli, ping] }, timeoutSeconds: 3 }
+          livenessProbe: { exec: { command: [redis-cli, ping] }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: redis, namespace: demo-shop }
+spec:
+  selector: { app: redis }
+  ports: [{ port: 6379 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: shoppers, namespace: demo-shop }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: shoppers } }
+  template:
+    metadata: { labels: { app: shoppers, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, shop.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "shoppers" }
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { cpu: 300m, memory: 192Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }

@@ -1,0 +1,116 @@
+# What the platform needs in the cluster: Prometheus with the measurements of the apps and of every node, and an
+# account that may only read. Each app in apps/ gives that account access to its own namespace.
+apiVersion: v1
+kind: Namespace
+metadata: { name: monitoring, labels: { app.kubernetes.io/part-of: infra-intelligence-demo } }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: infra-intelligence-reader, namespace: monitoring }
+automountServiceAccountToken: false
+---
+# The least access the Kubernetes connector needs: get and list. Secrets and config maps are deliberately absent.
+# A RoleBinding limits it to one namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: infra-intelligence-reader }
+rules:
+  - { apiGroups: [""], resources: [pods, services, events, persistentvolumeclaims], verbs: [get, list] }
+  - { apiGroups: [""], resources: [pods/log], verbs: [get] } # Only for the option "Read recent pod logs".
+  - { apiGroups: [apps], resources: [deployments, statefulsets, daemonsets], verbs: [get, list] }
+  - { apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: infra-intelligence-node-reader }
+rules:
+  - { apiGroups: [""], resources: [nodes], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: infra-intelligence-node-reader }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: infra-intelligence-node-reader }
+subjects: [{ kind: ServiceAccount, name: infra-intelligence-reader, namespace: monitoring }]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: prometheus, namespace: monitoring }
+---
+# Finds the pods, and reads the measurements of each kubelet: CPU, memory, disk and network by node and container.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: infra-intelligence-prometheus }
+rules:
+  - { apiGroups: [""], resources: [pods, nodes], verbs: [get, list, watch] }
+  - { apiGroups: [""], resources: [nodes/metrics], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: infra-intelligence-prometheus }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: infra-intelligence-prometheus }
+subjects: [{ kind: ServiceAccount, name: prometheus, namespace: monitoring }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: prometheus, namespace: monitoring }
+data:
+  prometheus.yml: |
+    global: { scrape_interval: 5s, scrape_timeout: 4s }
+    scrape_configs:
+      - job_name: apps
+        kubernetes_sd_configs: [{ role: pod }]
+        relabel_configs:
+          - { source_labels: [__meta_kubernetes_namespace], regex: "demo-.+", action: keep }
+          - { source_labels: [__meta_kubernetes_pod_label_metrics], regex: "enabled", action: keep }
+          # Containers without a port would become targets that never answer.
+          - { source_labels: [__meta_kubernetes_pod_container_port_number], regex: ".+", action: keep }
+          - { source_labels: [__meta_kubernetes_pod_label_app], target_label: service }
+          - { source_labels: [__meta_kubernetes_pod_name], target_label: instance }
+          - { source_labels: [__meta_kubernetes_namespace], target_label: namespace }
+          - { source_labels: [__meta_kubernetes_pod_node_name], target_label: node }
+      - job_name: kubelet
+        scheme: https
+        metrics_path: /metrics/cadvisor
+        track_timestamps_staleness: true # Otherwise the last values of removed pods count for five more minutes.
+        authorization: { credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token }
+        tls_config: { insecure_skip_verify: true } # The kubelets of kind sign their own certificates.
+        kubernetes_sd_configs: [{ role: node }]
+        relabel_configs:
+          - { source_labels: [__meta_kubernetes_node_name], target_label: node }
+          - { source_labels: [__meta_kubernetes_node_name], target_label: instance }
+        metric_relabel_configs:
+          # Whole nodes have id "/" or none. Of the containers, only those of the apps are kept.
+          - { source_labels: [id, namespace], regex: "/?;|.*;demo-.+", action: keep }
+          - { source_labels: [__name__], regex: "machine_.+|container_(cpu_usage|memory_working_set|spec_cpu_(quota|period)|spec_memory_limit|network_(receive|transmit)_bytes|fs_(usage|limit)_bytes).*", action: keep }
+          - { source_labels: [pod], regex: "(.+)-[a-z0-9]{8,10}-[a-z0-9]{5}", target_label: service }
+          - { regex: "image|name", action: labeldrop }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: prometheus, namespace: monitoring }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: prometheus } }
+  template:
+    metadata: { labels: { app: prometheus } }
+    spec:
+      serviceAccountName: prometheus
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.5.0
+          args: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=1d"]
+          ports: [{ containerPort: 9090 }]
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { cpu: 500m, memory: 384Mi } }
+          readinessProbe: { httpGet: { path: /-/ready, port: 9090 } }
+          livenessProbe: { httpGet: { path: /-/healthy, port: 9090 } }
+          volumeMounts: [{ name: config, mountPath: /etc/prometheus }, { name: data, mountPath: /prometheus }]
+      volumes: [{ name: config, configMap: { name: prometheus } }, { name: data, emptyDir: { sizeLimit: 512Mi } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: prometheus, namespace: monitoring }
+spec:
+  type: NodePort # Reached over the private Docker network of kind, not from outside this machine.
+  selector: { app: prometheus }
+  ports: [{ port: 9090, nodePort: 30090 }]

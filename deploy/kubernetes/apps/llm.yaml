@@ -1,0 +1,99 @@
+# LLM app: Qwen2.5 0.5B Instruct, a real language model on CPU (demo/llm), a gateway and users who ask questions.
+apiVersion: v1
+kind: Namespace
+metadata: { name: demo-llm, labels: { app.kubernetes.io/part-of: infra-intelligence-demo } }
+---
+# Lets the platform read this namespace. The role is in ../monitoring.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: infra-intelligence-reader, namespace: demo-llm }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: infra-intelligence-reader }
+subjects: [{ kind: ServiceAccount, name: infra-intelligence-reader, namespace: monitoring }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: llm-server, namespace: demo-llm }
+spec:
+  replicas: 1
+  strategy: { type: Recreate } # The node has room for one copy.
+  selector: { matchLabels: { app: llm-server } }
+  template:
+    metadata: { labels: { app: llm-server, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: { pool: llm } # The image is loaded on this node only.
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: llama
+          image: infra-intelligence/demo-llm:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8080 }]
+          resources: { requests: { cpu: 500m, memory: 640Mi }, limits: { cpu: "2", memory: 1Gi } }
+          startupProbe: { httpGet: { path: /health, port: 8080 }, periodSeconds: 3, failureThreshold: 40 }
+          readinessProbe: { httpGet: { path: /health, port: 8080 }, timeoutSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8080 }, timeoutSeconds: 10 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: llm-server, namespace: demo-llm }
+spec:
+  selector: { app: llm-server }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: llm-gateway, namespace: demo-llm }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: llm-gateway } }
+  template:
+    metadata: { labels: { app: llm-gateway, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, llm.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "llm-gateway" }
+            - { name: MODEL_URL, value: "http://llm-server:8080" }
+          resources: { requests: { cpu: 25m, memory: 64Mi }, limits: { cpu: 200m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: llm-gateway, namespace: demo-llm }
+spec:
+  selector: { app: llm-gateway }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: llm-users, namespace: demo-llm }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: llm-users } }
+  template:
+    metadata: { labels: { app: llm-users, metrics: enabled } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: infra-intelligence/demo-apps:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: [python, llm.py]
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: SERVICE_NAME, value: "llm-users" }
+            - { name: GATEWAY_URL, value: "http://llm-gateway:8080" }
+          resources: { requests: { cpu: 25m, memory: 48Mi }, limits: { cpu: 200m, memory: 128Mi } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: 8080 }, timeoutSeconds: 5 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
